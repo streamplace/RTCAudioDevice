@@ -1,6 +1,87 @@
 import Foundation
 import AVFAudio
 
+// Owns AVAudioSession configuration for the audio device, deriving it from what
+// the device is actually doing rather than fixing it at app boot:
+//  - playback only: .playback category, so media routes with full quality to
+//    Bluetooth (A2DP), AirPlay, etc., and no record-side routing rules apply.
+//  - recording (with or without playout): .playAndRecord with Bluetooth options
+//    (including .allowBluetoothA2DP, without which headphones fall back to
+//    call-quality HFP or refuse to route at all).
+//  - idle: deactivate with .notifyOthersOnDeactivation so other apps' audio resumes.
+final class AudioSessionCoordinator {
+  private struct Config: Equatable {
+    let category: AVAudioSession.Category
+    let mode: AVAudioSession.Mode
+    let options: AVAudioSession.CategoryOptions
+    let active: Bool
+  }
+
+  private let audioSession: AVAudioSession
+  private var applied: Config?
+
+  init(audioSession: AVAudioSession) {
+    self.audioSession = audioSession
+  }
+
+  private func desiredConfig(play: Bool, record: Bool) -> Config {
+    if record {
+      return Config(category: .playAndRecord,
+                    mode: .default,
+                    options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP],
+                    active: true)
+    }
+    if play {
+      return Config(category: .playback,
+                    mode: .moviePlayback,
+                    options: [],
+                    active: true)
+    }
+    return Config(category: .playback, mode: .default, options: [], active: false)
+  }
+
+  func needsChange(play: Bool, record: Bool) -> Bool {
+    desiredConfig(play: play, record: record) != applied
+  }
+
+  // Forget what we think is applied, e.g. after an interruption or media services
+  // reset deactivated the session behind our back.
+  func invalidate() {
+    applied = nil
+  }
+
+  @discardableResult
+  func apply(play: Bool, record: Bool) -> Bool {
+    let desired = desiredConfig(play: play, record: record)
+    guard desired != applied else {
+      return true
+    }
+
+    if !desired.active {
+      do {
+        try audioSession.setActive(false, options: [.notifyOthersOnDeactivation])
+      } catch {
+        // Deactivation can fail if e.g. other I/O is still running; not critical.
+        print("AudioSessionCoordinator: deactivate failed (ignoring): \(error)")
+      }
+      applied = desired
+      return true
+    }
+
+    do {
+      try audioSession.setCategory(desired.category, mode: desired.mode, options: desired.options)
+      try audioSession.setActive(true)
+    } catch {
+      print("AudioSessionCoordinator: failed to apply category=\(desired.category.rawValue) mode=\(desired.mode.rawValue): \(error)")
+      applied = nil
+      return false
+    }
+    applied = desired
+    print("AudioSessionCoordinator applied: \(audioSession.describedState)")
+    return true
+  }
+}
+
 protocol AudioSessionHandler: AnyObject {
   var audioSession: AVAudioSession { get }
   
@@ -100,6 +181,27 @@ extension AudioSessionHandler {
     }
   }
 
+  // Opt the built-in mic into stereo capture when it's the active input. Unlike
+  // configureStereoRecording below, this never calls setPreferredInput, so it can't
+  // steal routing from an external input the user chose (e.g. a Bluetooth mic).
+  func configureStereoCapture() {
+    guard let builtInMic = audioSession.currentRoute.inputs.first(where: { $0.portType == .builtInMic }) else {
+      return
+    }
+    guard let dataSources = builtInMic.dataSources,
+          let frontStereo = dataSources.first(where: { $0.orientation == .front }),
+          frontStereo.supportedPolarPatterns?.contains(.stereo) == true else {
+      return
+    }
+    do {
+      try frontStereo.setPreferredPolarPattern(.stereo)
+      try builtInMic.setPreferredDataSource(frontStereo)
+      try audioSession.setPreferredInputOrientation(.portrait)
+    } catch {
+      print("Unable to configure stereo capture: \(error)")
+    }
+  }
+
   func configureStereoRecording() {
     // Find the built-in microphone input.
     guard let availableInputs = audioSession.availableInputs,
@@ -140,7 +242,7 @@ extension AudioSessionHandler {
       try audioSession.setPreferredInputOrientation(.portrait)
       
     } catch {
-      fatalError("Unable to select the \(frontStereo.dataSourceName) data source.")
+      print("Unable to select the \(frontStereo.dataSourceName) data source: \(error)")
     }
   }
 }
